@@ -1,55 +1,266 @@
 package main
 
 import (
-	"bytes"
-	"os/exec"
+	"context"
+	"encoding/base64"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
-	// "github.com/pedromg/gocontrol"
+	"time"
 )
 
-const the_file = "./test/gocontrol.json"
+const theFile = "./test/gocontrol.json"
 
 func TestInexistentJSONFile(t *testing.T) {
-	f := "./test/not_existing_agocontrol.json"
-	_, e := getRequestInfo(f)
-	if e == nil {
-		t.Error("JSON File Load Error:", e)
-	}
-}
-func TestValidJSONFile(t *testing.T) {
-	r, e := getRequestInfo(the_file)
-	if e != nil {
-		t.Error("JSON File Load Error:", e)
-	}
-	if r[0].URL != "github.com" || r[1].URL != "google.com" {
-		t.Error("Unmarshaled JSON error")
-	}
-	if r[0].Secure != true || r[1].Secure != false {
-		t.Error("Unmarshaled JSON error")
+	if _, err := getRequestInfo("./test/not_existing_agocontrol.json"); err == nil {
+		t.Error("expected an error for a missing file")
 	}
 }
 
-func TestScriptExists(t *testing.T) {
-	r, _ := getRequestInfo(the_file)
-	for _, elem := range r {
-		cmd := exec.Command("sh", elem.Script)
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		err := cmd.Run()
-		if err != nil {
-			t.Error("Script error,", err)
+func TestValidJSONFile(t *testing.T) {
+	r, err := getRequestInfo(theFile)
+	if err != nil {
+		t.Fatal("JSON file load error:", err)
+	}
+	if r[0].URL != "github.com" || r[1].URL != "google.com" {
+		t.Error("unmarshaled URLs wrong")
+	}
+	if !r[0].Secure || r[1].Secure {
+		t.Error("unmarshaled Secure wrong")
+	}
+	if r[0].Type != "http" || r[0].Method != "GET" || r[0].Timeout != defaultTimeout {
+		t.Errorf("defaults not applied: %+v", r[0])
+	}
+}
+
+func TestConfigValidation(t *testing.T) {
+	bad := map[string]string{
+		"no url":         `[{"name":"x"}]`,
+		"bad type":       `[{"type":"ping","url":"x"}]`,
+		"tcp no port":    `[{"type":"tcp","url":"example.com"}]`,
+		"email no smtp":  `[{"url":"x","email":true,"emailaddress":"a@b.c"}]`,
+		"log no file":    `[{"url":"x","log":true}]`,
+		"expect on HEAD": `[{"url":"x","method":"head","expect":"ok"}]`,
+		"empty":          `[]`,
+	}
+	for name, j := range bad {
+		if _, err := jsonToRequestinfo([]byte(j)); err == nil {
+			t.Errorf("%s: expected a validation error", name)
 		}
 	}
 }
 
-func TestValidRequest(t *testing.T) {
-	t.Log("is this a valid check request ?")
+func TestScriptRuns(t *testing.T) {
+	r, _ := getRequestInfo(theFile)
+	dir := t.TempDir()
+	for _, elem := range r {
+		script, _ := filepath.Abs(elem.Script)
+		cmdDir, _ := os.Getwd()
+		os.Chdir(dir) // the scripts write .res files into the working dir
+		out, err := execScript(context.Background(), RequestInfo{Script: script, ScriptTimeout: 5})
+		os.Chdir(cmdDir)
+		if err != nil || !strings.Contains(out, "Test.") {
+			t.Errorf("script %s: out=%q err=%v", elem.Script, out, err)
+		}
+	}
 }
 
-func TestValidReply(t *testing.T) {
-	t.Log("is the reply covered ?")
+func TestScriptTimeout(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "slow.sh")
+	os.WriteFile(script, []byte("sleep 10\n"), 0700)
+	start := time.Now()
+	_, err := execScript(context.Background(), RequestInfo{Script: script, ScriptTimeout: 1})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("expected timeout error, got %v", err)
+	}
+	if time.Since(start) > 8*time.Second {
+		t.Error("script was not stopped in time")
+	}
 }
 
-func TestSendEmail(t *testing.T) {
-	t.Log("email sent ?")
+func httpCfg(t *testing.T, url string, extra func(*RequestInfo)) RequestInfo {
+	t.Helper()
+	c := RequestInfo{Name: "test", URL: url}
+	if extra != nil {
+		extra(&c)
+	}
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestHTTPChecks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Write([]byte(`{"status":"ok"}`))
+		case "/error":
+			w.WriteHeader(http.StatusBadGateway)
+		case "/slow":
+			time.Sleep(300 * time.Millisecond)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name   string
+		cfg    RequestInfo
+		wantUp bool
+	}{
+		{"ok", httpCfg(t, srv.URL+"/ok", nil), true},
+		{"5xx alerts by default", httpCfg(t, srv.URL+"/error", nil), false},
+		{"404 alerts by default", httpCfg(t, srv.URL+"/missing", nil), false},
+		{"listed codes only", httpCfg(t, srv.URL+"/missing", func(c *RequestInfo) { c.StatusCode = []int{500} }), true},
+		{"expect found", httpCfg(t, srv.URL+"/ok", func(c *RequestInfo) { c.Expect = `"ok"` }), true},
+		{"expect missing", httpCfg(t, srv.URL+"/ok", func(c *RequestInfo) { c.Expect = "healthy" }), false},
+		{"too slow", httpCfg(t, srv.URL+"/slow", func(c *RequestInfo) { c.MaxLatency = 100 }), false},
+		{"timeout", httpCfg(t, srv.URL+"/slow", func(c *RequestInfo) { c.Timeout = 1; c.MaxLatency = 0 }), true},
+	}
+	for _, tc := range cases {
+		res := newWorker(tc.cfg).check(context.Background())
+		if (res.err == nil) != tc.wantUp {
+			t.Errorf("%s: wantUp=%v, got err=%v detail=%q", tc.name, tc.wantUp, res.err, res.detail)
+		}
+	}
+}
+
+func TestHTTPTimeout(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-block }))
+	defer srv.Close()
+	defer close(block)
+
+	start := time.Now()
+	res := newWorker(httpCfg(t, srv.URL, func(c *RequestInfo) { c.Timeout = 1 })).check(context.Background())
+	if res.err == nil {
+		t.Fatal("expected a timeout error")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Errorf("timeout not enforced, took %s", time.Since(start))
+	}
+}
+
+func TestHTTPNoLeakedConnections(t *testing.T) {
+	var open int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(strings.Repeat("x", 10000)))
+	}))
+	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			atomic.AddInt64(&open, 1)
+		case http.StateClosed, http.StateHijacked:
+			atomic.AddInt64(&open, -1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	w := newWorker(httpCfg(t, srv.URL, nil))
+	for i := 0; i < 20; i++ {
+		if res := w.check(context.Background()); res.err != nil {
+			t.Fatal(res.err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := atomic.LoadInt64(&open); n > 1 {
+		t.Errorf("%d connections still open after 20 checks", n)
+	}
+}
+
+func TestTCPCheck(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	up := RequestInfo{Type: "tcp", URL: addr}
+	up.normalize()
+	if res := newWorker(up).check(context.Background()); res.err != nil {
+		t.Errorf("open port reported down: %v", res.err)
+	}
+	ln.Close()
+	if res := newWorker(up).check(context.Background()); res.err == nil {
+		t.Error("closed port reported up")
+	}
+}
+
+func TestMemoryCheck(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "meminfo")
+	os.WriteFile(f, []byte("MemTotal:  4000000 kB\nMemFree:  100000 kB\nMemAvailable:  512000 kB\n"), 0600)
+	if res := checkMemory(RequestInfo{MinFreeMB: 400}, f); res.err != nil {
+		t.Errorf("500 MB available should pass a 400 MB minimum: %v", res.err)
+	}
+	if res := checkMemory(RequestInfo{MinFreeMB: 600}, f); res.err == nil {
+		t.Error("500 MB available should fail a 600 MB minimum")
+	}
+}
+
+// TestOutageLifecycle walks a service through down -> recovery and checks
+// the alert cap, the delayed script and the recovery notice.
+func TestOutageLifecycle(t *testing.T) {
+	var down atomic.Bool
+	down.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	script := filepath.Join(dir, "restart.sh")
+	os.WriteFile(script, []byte("echo restarted >> "+marker+"\n"), 0700)
+	logFile := filepath.Join(dir, "gocontrol.log")
+
+	w := newWorker(httpCfg(t, srv.URL, func(c *RequestInfo) {
+		c.MaxAlerts = 2
+		c.DelayedBy = 1
+		c.Script = script
+		c.Log = true
+		c.LogFile = logFile
+	}))
+	for i := 0; i < 5; i++ {
+		w.tick(context.Background())
+	}
+	down.Store(false)
+	w.tick(context.Background())
+
+	ran, _ := os.ReadFile(marker)
+	// DelayedBy=1: runs on failures 2 and 4.
+	if n := strings.Count(string(ran), "restarted"); n != 2 {
+		t.Errorf("script ran %d times, want 2", n)
+	}
+	logged, _ := os.ReadFile(logFile)
+	if n := strings.Count(string(logged), " DOWN "); n != 2 {
+		t.Errorf("%d DOWN alerts logged, want 2 (maxalerts):\n%s", n, logged)
+	}
+	if !strings.Contains(string(logged), " RECOVERED ") {
+		t.Errorf("no recovery logged:\n%s", logged)
+	}
+	if w.failures != 0 || w.alertsSent != 0 {
+		t.Error("counters not reset after recovery")
+	}
+}
+
+func TestBuildMessage(t *testing.T) {
+	cfg := RequestInfo{Name: "clinic", Type: "http", URL: "x", SMTPEmail: "from@x", EmailAddress: "a@x, b@x", SMTPHost: "smtp"}
+	msg := string(buildMessage(cfg, "DOWN", "bad status 502"))
+	if !strings.Contains(msg, "To: a@x, b@x\r\n") || !strings.Contains(msg, "Subject: gocontrol DOWN: clinic\r\n") {
+		t.Errorf("headers wrong:\n%s", msg)
+	}
+	parts := strings.SplitN(msg, "\r\n\r\n", 2)
+	body, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(parts[1], "\r\n", ""))
+	if err != nil || !strings.Contains(string(body), "bad status 502") {
+		t.Errorf("body wrong: %q %v", body, err)
+	}
 }

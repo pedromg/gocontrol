@@ -23,3 +23,8 @@ _testmain.go
 *.test
 *.prof
 *.swp
+
+# test output
+test/*.log
+*.res
+gocontrol.linux
