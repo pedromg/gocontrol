@@ -34,6 +34,8 @@ type worker struct {
 	failures     int // consecutive failed checks
 	alertsSent   int // alerts sent during the current outage
 	lastCertWarn time.Time
+	quietSince   time.Time // set while down during quiet hours
+	now          func() time.Time
 }
 
 func newWorker(cfg RequestInfo) *worker {
@@ -41,7 +43,7 @@ func newWorker(cfg RequestInfo) *worker {
 	// A fresh connection per check, so a dead backend is not hidden by a
 	// pooled connection, and no idle connections pile up between checks.
 	tr.DisableKeepAlives = true
-	return &worker{cfg: cfg, client: &http.Client{Transport: tr}}
+	return &worker{cfg: cfg, client: &http.Client{Transport: tr}, now: time.Now}
 }
 
 func startWorker(ctx context.Context, cfg RequestInfo, wg *sync.WaitGroup) {
@@ -65,26 +67,40 @@ func (w *worker) tick(ctx context.Context) {
 		return // shutting down; the failure is ours, not the target's
 	}
 
-	if res.certWarning != "" && time.Since(w.lastCertWarn) > 24*time.Hour {
-		w.lastCertWarn = time.Now()
+	now := w.now()
+	quiet := w.cfg.inQuiet(now)
+
+	if res.certWarning != "" && !quiet && now.Sub(w.lastCertWarn) > 24*time.Hour {
+		w.lastCertWarn = now
 		log.Printf("[%s] WARNING %s", w.cfg.Name, res.certWarning)
 		notify(w.cfg, "WARNING", res.certWarning)
 	}
 
 	if res.err == nil {
-		if w.failures > 0 {
-			msg := fmt.Sprintf("back up after %d failed checks (%s)", w.failures, res.detail)
-			log.Printf("[%s] RECOVERED %s", w.cfg.Name, msg)
-			if w.alertsSent > 0 {
-				notify(w.cfg, "RECOVERED", msg)
+		w.recovered(now, res)
+		return
+	}
+
+	if quiet {
+		// Hold alerts and the script; the failure count is frozen too, so
+		// after the window delayedby starts again from the first failure.
+		if w.quietSince.IsZero() {
+			w.quietSince = now
+			msg := fmt.Sprintf("%v (quiet hours: alerts and script on hold)", res.err)
+			if w.cfg.Log {
+				writeLog(w.cfg, "QUIET", msg)
 			}
 		}
-		w.failures, w.alertsSent = 0, 0
+		log.Printf("[%s] DOWN (quiet hours) %v", w.cfg.Name, res.err)
 		return
 	}
 
 	w.failures++
 	msg := fmt.Sprintf("%v (failed check %d in a row)", res.err, w.failures)
+	if !w.quietSince.IsZero() {
+		msg += fmt.Sprintf("\nstill down after quiet hours; down since %s", w.quietSince.Format("2006-01-02 15:04"))
+		w.quietSince = time.Time{}
+	}
 	log.Printf("[%s] DOWN %s", w.cfg.Name, msg)
 
 	if w.shouldRunScript() {
@@ -112,6 +128,26 @@ func (w *worker) tick(ctx context.Context) {
 		}
 		notify(w.cfg, "DOWN", msg)
 	}
+}
+
+func (w *worker) recovered(now time.Time, res result) {
+	switch {
+	case w.failures > 0:
+		msg := fmt.Sprintf("back up after %d failed checks (%s)", w.failures, res.detail)
+		log.Printf("[%s] RECOVERED %s", w.cfg.Name, msg)
+		if w.alertsSent > 0 {
+			notify(w.cfg, "RECOVERED", msg)
+		}
+	case !w.quietSince.IsZero():
+		msg := fmt.Sprintf("back up after %s down during quiet hours (%s)",
+			now.Sub(w.quietSince).Round(time.Minute), res.detail)
+		log.Printf("[%s] RECOVERED %s", w.cfg.Name, msg)
+		if w.cfg.Log {
+			writeLog(w.cfg, "RECOVERED", msg)
+		}
+	}
+	w.failures, w.alertsSent = 0, 0
+	w.quietSince = time.Time{}
 }
 
 // shouldRunScript runs the script once more than DelayedBy checks have failed
@@ -227,18 +263,32 @@ func (w *worker) certWarning(resp *http.Response) string {
 	return fmt.Sprintf("TLS certificate expires on %s (%d days left)", exp.Format("2006-01-02"), int(left.Hours()/24))
 }
 
+// checkTCP checks that every port in the check's range is listening.
 func (w *worker) checkTCP(ctx context.Context) result {
 	var d net.Dialer
-	start := time.Now()
-	conn, err := d.DialContext(ctx, "tcp", w.cfg.URL)
-	if err != nil {
-		return result{err: err}
+	var closed []string
+	var slowest time.Duration
+	for _, addr := range w.cfg.addrs {
+		start := time.Now()
+		conn, err := d.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Err != nil {
+				err = opErr.Err
+			}
+			closed = append(closed, fmt.Sprintf("%s (%v)", addr, err))
+			continue
+		}
+		conn.Close()
+		slowest = max(slowest, time.Since(start))
 	}
-	conn.Close()
-	latency := time.Since(start)
+	if len(closed) > 0 {
+		return result{err: fmt.Errorf("%d of %d ports not listening: %s",
+			len(closed), len(w.cfg.addrs), strings.Join(closed, ", "))}
+	}
 	return result{
-		detail: fmt.Sprintf("port open, connected in %s", latency.Round(time.Millisecond)),
-		err:    w.latencyError(latency),
+		detail: fmt.Sprintf("%d port(s) open, slowest connect %s", len(w.cfg.addrs), slowest.Round(time.Millisecond)),
+		err:    w.latencyError(slowest),
 	}
 }
 

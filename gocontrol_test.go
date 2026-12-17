@@ -264,3 +264,131 @@ func TestBuildMessage(t *testing.T) {
 		t.Errorf("body wrong: %q %v", body, err)
 	}
 }
+
+func at(hhmm string) time.Time {
+	t, _ := time.Parse("2006-01-02 15:04", "2026-12-17 "+hhmm)
+	return t
+}
+
+func TestQuietWindows(t *testing.T) {
+	ws, err := parseQuiet("01:00-05:00, 22:30-00:15")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := RequestInfo{quiet: ws}
+	for hhmm, want := range map[string]bool{
+		"00:59": false, "01:00": true, "04:59": true, "05:00": false,
+		"22:29": false, "22:30": true, "23:59": true, "00:00": true, "00:15": false, "12:00": false,
+	} {
+		if got := c.inQuiet(at(hhmm)); got != want {
+			t.Errorf("%s: inQuiet=%v want %v", hhmm, got, want)
+		}
+	}
+	for _, bad := range []string{"1-5", "01:00", "25:00-26:00", "03:00-03:00"} {
+		if _, err := parseQuiet(bad); err == nil {
+			t.Errorf("%q: expected an error", bad)
+		}
+	}
+}
+
+// TestQuietHours: down during the night holds alerts and the script; still
+// down after the window alerts at once and restarts after delayedby.
+func TestQuietHours(t *testing.T) {
+	var down atomic.Bool
+	down.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	script := filepath.Join(dir, "restart.sh")
+	os.WriteFile(script, []byte("echo restarted >> "+marker+"\n"), 0700)
+	logFile := filepath.Join(dir, "gocontrol.log")
+
+	w := newWorker(httpCfg(t, srv.URL, func(c *RequestInfo) {
+		c.Quiet = "01:00-05:00"
+		c.DelayedBy = 1
+		c.Script = script
+		c.Log = true
+		c.LogFile = logFile
+	}))
+	clock := at("02:00")
+	w.now = func() time.Time { return clock }
+	tick := func(hhmm string) { clock = at(hhmm); w.tick(context.Background()) }
+
+	for _, hhmm := range []string{"02:00", "03:00", "04:59"} {
+		tick(hhmm)
+	}
+	logged, _ := os.ReadFile(logFile)
+	if _, err := os.Stat(marker); err == nil || strings.Contains(string(logged), " DOWN ") {
+		t.Fatalf("script or alert during quiet hours:\n%s", logged)
+	}
+	if strings.Count(string(logged), " QUIET ") != 1 {
+		t.Errorf("want exactly one QUIET line:\n%s", logged)
+	}
+
+	tick("05:00") // first failure after the window: alert, no script yet
+	logged, _ = os.ReadFile(logFile)
+	if !strings.Contains(string(logged), "still down after quiet hours; down since 2026-12-17 02:00") {
+		t.Errorf("first alert after quiet hours should say since when:\n%s", logged)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("script ran before delayedby")
+	}
+	tick("05:01") // second failure: script runs
+	if _, err := os.Stat(marker); err != nil {
+		t.Error("script did not run after quiet hours + delayedby")
+	}
+
+	// A night-only slowdown: logged as recovered, no alerts at all.
+	down.Store(false)
+	tick("05:02")
+	down.Store(true)
+	tick("02:00")
+	down.Store(false)
+	tick("03:30")
+	logged, _ = os.ReadFile(logFile)
+	if !strings.Contains(string(logged), "back up after 1h30m0s down during quiet hours") {
+		t.Errorf("quiet-only outage recovery not logged:\n%s", logged)
+	}
+}
+
+func TestTCPPortRange(t *testing.T) {
+	var lns []net.Listener
+	for i := 0; i < 3; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		lns = append(lns, ln)
+	}
+	cfg := RequestInfo{Type: "tcp", URL: "127.0.0.1:1"}
+	if err := cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.addrs = []string{lns[0].Addr().String(), lns[1].Addr().String(), lns[2].Addr().String()}
+	if res := newWorker(cfg).check(context.Background()); res.err != nil {
+		t.Errorf("all open, got %v", res.err)
+	}
+	gone := lns[1].Addr().String()
+	lns[1].Close()
+	res := newWorker(cfg).check(context.Background())
+	if res.err == nil || !strings.Contains(res.err.Error(), "1 of 3 ports not listening: "+gone) {
+		t.Errorf("want the closed port named, got %v", res.err)
+	}
+
+	addrs, err := expandPorts("127.0.0.1:4000-4003")
+	if err != nil || len(addrs) != 4 || addrs[3] != "127.0.0.1:4003" {
+		t.Errorf("expandPorts: %v %v", addrs, err)
+	}
+	for _, bad := range []string{"localhost", "h:4003-4000", "h:0", "h:1-500", "h:x"} {
+		if _, err := expandPorts(bad); err == nil {
+			t.Errorf("%q: expected an error", bad)
+		}
+	}
+}

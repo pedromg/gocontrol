@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -58,6 +57,12 @@ type RequestInfo struct {
 	EmailAddress string
 	Log          bool
 	LogFile      string
+	// Daily windows ("01:00-05:00", comma separated, server local time)
+	// during which failures are logged but no alerts are sent and no script runs.
+	Quiet string
+
+	quiet []window // parsed Quiet
+	addrs []string // tcp: addresses to dial, from URL
 }
 
 func jsonToRequestinfo(j []byte) ([]RequestInfo, error) {
@@ -103,9 +108,11 @@ func (c *RequestInfo) normalize() error {
 			return errors.New("expect needs a response body; it cannot be used with method HEAD")
 		}
 	case "tcp":
-		if _, _, err := net.SplitHostPort(c.URL); err != nil {
-			return fmt.Errorf("tcp checks need url as host:port: %w", err)
+		addrs, err := expandPorts(c.URL)
+		if err != nil {
+			return err
 		}
+		c.addrs = addrs
 	case "memory":
 		if runtime.GOOS != "linux" {
 			return errors.New("memory checks are only supported on Linux")
@@ -140,6 +147,11 @@ func (c *RequestInfo) normalize() error {
 	if c.Log && c.LogFile == "" {
 		return errors.New("log is on but logfile is missing")
 	}
+	quiet, err := parseQuiet(c.Quiet)
+	if err != nil {
+		return err
+	}
+	c.quiet = quiet
 	return nil
 }
 
