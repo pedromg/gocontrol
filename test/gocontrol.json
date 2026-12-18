@@ -1,6 +1,6 @@
 [
-	{"name": "Github index",
-	"url": "github.com", 
+	{"name": "Example site",
+	"url": "example.com", 
 	"secure": true,
 	"interval": 5, 
 	"statuscode": [404,408,410,500,501,502,503,504],
@@ -12,8 +12,8 @@
 	"log": true, 
 	"logfile": "gocontrol_1.log"},
 	
-	{"name": "Google index",
-	"url": "google.com", 
+	{"name": "Example org",
+	"url": "example.org", 
 	"secure": false,
 	"interval": 10, 
 	"statuscode": [500,501,502,503,504],
@@ -26,7 +26,7 @@
 	"logfile": "gocontrol_2.log"},
 
 	{"name": "Invalid address",
-	"url":"aninvalidgoogleaddress.invalidcom", 
+	"url":"unreachable.invalid", 
 	"secure": false,
 	"interval": 15, 
 	"statuscode": [],

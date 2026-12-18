@@ -27,7 +27,7 @@ func TestValidJSONFile(t *testing.T) {
 	if err != nil {
 		t.Fatal("JSON file load error:", err)
 	}
-	if r[0].URL != "github.com" || r[1].URL != "google.com" {
+	if r[0].URL != "example.com" || r[1].URL != "example.org" {
 		t.Error("unmarshaled URLs wrong")
 	}
 	if !r[0].Secure || r[1].Secure {
